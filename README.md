@@ -29,8 +29,13 @@ and the box reroutes live; **Save** persists to flash.
   the RAM≠NVS state.
 - **Built-in protocol test suite** — one click runs the device through the
   HELLO/round-trip/error-path battery and restores the pre-test state.
-- **JSON import/export** of rule tables; the reference studio table ships
-  in the page.
+- **Labels and groups** — name each rule, and divide the ordered list into
+  collapsible groups. Both are editor-side only (the 16-byte rule has no
+  room for text): they ride along in the JSON export and in the browser's
+  local storage, and survive a device **Get** as long as the rule bytes
+  still match. Unlabelled rules show an auto-generated summary.
+- **JSON import/export** of rule tables (with labels and group dividers);
+  the reference studio table ships in the page.
 - No build step, no dependencies — one static page.
 
 ## Trunk

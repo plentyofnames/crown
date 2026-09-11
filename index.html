@@ -43,6 +43,24 @@
   .rule .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
                margin: 3px 0; }
   .rule .idx { color: var(--dim); width: 26px; text-align: right; }
+  .rule input.label { flex: 1 1 140px; min-width: 120px; padding: 2px 6px;
+                      font-size: 12px; color: #fff; }
+  .rule input.label::placeholder { color: var(--dim); font-style: italic; }
+  .rule input.label:not(:focus) { background: transparent; border-color: transparent; }
+  .rule input.label:not(:focus):hover { border-color: var(--line); }
+  .sect { display: flex; gap: 6px; align-items: center; margin: 14px 0 6px;
+          padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+  .sect:first-child { margin-top: 0; }
+  .sect .fold { color: var(--dim); cursor: pointer; width: 14px;
+                user-select: none; }
+  .sect input.name { flex: 0 1 260px; padding: 2px 6px; font-size: 12px;
+                     font-weight: bold; color: #fff; letter-spacing: .5px;
+                     text-transform: uppercase; }
+  .sect input.name:not(:focus) { background: transparent; border-color: transparent; }
+  .sect input.name:not(:focus):hover { border-color: var(--line); }
+  .sect .count { color: var(--dim); font-size: 11px; }
+  .sect .tools { margin-left: auto; display: flex; gap: 4px; }
+  .sect .tools button { padding: 2px 7px; font-size: 11px; }
   .rule .arrow { color: var(--dim); }
   .lbl { color: var(--dim); font-size: 11px; width: 26px; text-align: right; }
   .chips { display: flex; gap: 3px; flex-wrap: wrap; }
@@ -89,6 +107,7 @@
     <span id="dirty">RAM ≠ NVS (unsaved)</span>
     <span class="sep"></span>
     <button id="addBtn">+ Rule</button>
+    <button id="sectBtn">+ Group</button>
     <button id="studioBtn">Load studio default</button>
     <button id="exportBtn">Export JSON</button>
     <button id="importBtn">Import JSON</button>
@@ -105,7 +124,9 @@
   </div>
   <div id="rules"></div>
   <div class="hint">Rules are evaluated top-down, first match wins per
-    destination. Channels apply to voice classes, the mfr filter to SYSEX.</div>
+    destination. Channels apply to voice classes, the mfr filter to SYSEX.
+    Labels and groups live in this editor (and its JSON export), not on
+    the device — groups are dividers in the ordered list, not routing.</div>
 </section>
 <aside>
   <div class="side">
@@ -120,7 +141,7 @@
 </main>
 <script>
 "use strict";
-const BUILD = "2026-09-01h (link-down warnings)";
+const BUILD = "2026-09-11a (labels + groups)";
 // ---------------------------------------------------------------- constants
 const PFX = [0xF0, 0x7D, 0x45, 0x53, 0x43];
 const CMD = { HELLO:0x01, GET:0x10, SET:0x11, SAVE:0x12, REVERT:0x13,
@@ -142,17 +163,30 @@ const CLS = [["NOTE",0x0001],["CC",0x0002],["PROG",0x0004],["PRESS",0x0008],
              ["SPP",0x0100],["SYSC",0x0200],["SENS",0x0400],["RST",0x0800]];
 const VOICE = 0x001F, MAX_RULES = 64;
 
+// Editor-side list items: firmware rules plus positional section headers
+// ({section:"name", collapsed}). Labels/sections never reach the device —
+// the 16-byte rule blob has no room for text — they live in the JSON
+// export and in localStorage.
 const STUDIO = (() => {                 // brief §6 — the live studio table
+  const sect = name => ({section: name, collapsed: false});
   const tap  = s => ({src:s, dest:0x0100, classes:0x023F, chan:0xFFFF,
-                      sxMode:0, sxId:0, xform:0, xparam:0});
-  const host = s => [
-    {src:s, dest:0x0001, classes:0x001F, chan:0x0E00, sxMode:0, sxId:0, xform:0, xparam:0},
-    {src:s, dest:0x0004, classes:0x001F, chan:0x8000, sxMode:0, sxId:0, xform:0, xparam:0},
-    {src:s, dest:0x0005, classes:0x09C0, chan:0x0000, sxMode:0, sxId:0, xform:0, xparam:0},
-    {src:s, dest:0x0004, classes:0x0020, chan:0x0000, sxMode:1, sxId:0x06, xform:0, xparam:0},
+                      sxMode:0, sxId:0, xform:0, xparam:0,
+                      label: `record tap IN ${s + 1}`});
+  const host = (s, name) => [sect(`${name} → studio`),
+    {src:s, dest:0x0001, classes:0x001F, chan:0x0E00, sxMode:0, sxId:0, xform:0, xparam:0,
+     label: "drums ch 10-12"},
+    {src:s, dest:0x0004, classes:0x001F, chan:0x8000, sxMode:0, sxId:0, xform:0, xparam:0,
+     label: "PCM 70 ch 16"},
+    {src:s, dest:0x0005, classes:0x09C0, chan:0x0000, sxMode:0, sxId:0, xform:0, xparam:0,
+     label: "clock + transport → drums, PCM 70"},
+    {src:s, dest:0x0004, classes:0x0020, chan:0x0000, sxMode:1, sxId:0x06, xform:0, xparam:0,
+     label: "Lexicon sysex → PCM 70"},
   ];
-  return [tap(0), tap(1), tap(2), tap(3), ...host(4), ...host(5), ...host(6)];
+  return [sect("Always be multitracking"), tap(0), tap(1), tap(2), tap(3),
+          ...host(4, "USB"), ...host(5, "BLE"), ...host(6, "RTP")];
 })();
+const isSect = it => "section" in it;
+const cloneItems = xs => xs.map(it => ({...it}));
 
 // ------------------------------------------------------------------- codec
 function crc16(d) {
@@ -346,8 +380,76 @@ function xactRaw(bytes, timeoutMs = 3000) {
 }
 
 // --------------------------------------------------------------- rule UI
-let rules = STUDIO.map(r => ({...r}));
+const rulesOf = xs => xs.filter(it => !isSect(it));
+let items = loadItems();          // rules + section headers, in order
+let rules = rulesOf(items);       // firmware view; refreshed by render()
 let trunkInfo = null;     // {role, own, peer, link} from TRUNKQ
+
+// --- annotation persistence ------------------------------------------
+const LS_ITEMS = "crown.items", LS_LABELS = "crown.labels";
+const fingerprint = r => hex(compile([r]).slice(8));
+function loadItems() {
+  try {
+    const xs = JSON.parse(localStorage.getItem(LS_ITEMS));
+    if (Array.isArray(xs) && xs.length) return normalizeItems(xs);
+  } catch (e) {}
+  return cloneItems(STUDIO);
+}
+function normalizeItems(xs) {
+  const out = [];
+  for (const it of xs) {
+    if (it && typeof it.section === "string")
+      out.push({section: it.section, collapsed: !!it.collapsed});
+    else if (it && typeof it === "object")
+      out.push({src: it.src|0, dest: it.dest>>>0, classes: it.classes|0,
+        chan: it.chan|0, sxMode: it.sxMode|0, sxId: it.sxId|0,
+        xform: it.xform|0, xparam: it.xparam|0,
+        label: typeof it.label === "string" ? it.label : ""});
+  }
+  if (rulesOf(out).length > MAX_RULES) throw new Error("too many rules");
+  return out;
+}
+function persistItems() {
+  try {
+    localStorage.setItem(LS_ITEMS, JSON.stringify(items));
+    // fingerprint → label map, so labels re-attach after a device GET
+    // that no longer matches the local table one-to-one
+    const map = JSON.parse(localStorage.getItem(LS_LABELS) || "{}");
+    for (const r of rules) if (r.label) map[fingerprint(r)] = r.label;
+    localStorage.setItem(LS_LABELS, JSON.stringify(map));
+  } catch (e) {}
+}
+// adopt a rule table read from the device, keeping annotations when the
+// bytes match the local table; otherwise fall back to fingerprint labels
+function adoptRules(rs) {
+  const local = rules;
+  const same = rs.length === local.length &&
+               rs.every((r, i) => fingerprint(r) === fingerprint(local[i]));
+  if (same) {
+    local.forEach((l, i) => Object.assign(l, rs[i]));
+    return;
+  }
+  let map = {};
+  try { map = JSON.parse(localStorage.getItem(LS_LABELS) || "{}"); } catch (e) {}
+  items = rs.map(r => ({...r, label: map[fingerprint(r)] || ""}));
+  log("info", "device table differs from the local one — groups dropped, " +
+              "labels re-attached where the rule bytes match");
+}
+// human summary of a rule, used as the label placeholder
+function describe(r) {
+  const src = (SRCS.find(([, v]) => v === r.src) || ["?"])[0];
+  const dst = DESTS.filter(([, b]) => r.dest & (1 << b)).map(([n]) => n);
+  const cls = CLS.filter(([, b]) => r.classes & b).map(([n]) => n);
+  let ch = "";
+  if (r.classes & VOICE) {
+    if (r.chan === 0xFFFF) ch = "all ch";
+    else if (!r.chan) ch = "no ch";
+    else ch = "ch " + Array.from({length: 16}, (_, b) => b)
+      .filter(b => r.chan & (1 << b)).map(b => b + 1).join(",");
+  }
+  return `${src} → ${dst.join("+") || "nowhere"} · ${cls.join(" ") || "nothing"}` +
+         (ch ? ` · ${ch}` : "");
+}
 function trunkLocked(kind, v) {   // kind: "src" | "dest bit"
   if (!trunkInfo) return false;
   const own = trunkInfo.own, peer = trunkInfo.peer;
@@ -364,14 +466,76 @@ function chip(text, on, cb, mini, dis) {
   else c.onclick = cb;
   return c;
 }
+function moveItem(k, dir) {          // swap list positions k and k+dir
+  const j = k + dir;
+  if (j < 0 || j >= items.length) return;
+  [items[k], items[j]] = [items[j], items[k]];
+  render();
+}
+function renderSection(s, k) {
+  const h = document.createElement("div"); h.className = "sect";
+  const fold = document.createElement("span"); fold.className = "fold";
+  fold.textContent = s.collapsed ? "▸" : "▾";
+  fold.title = s.collapsed ? "expand" : "collapse";
+  fold.onclick = () => { s.collapsed = !s.collapsed; render(); };
+  h.appendChild(fold);
+  const name = document.createElement("input");
+  name.className = "name"; name.value = s.section;
+  name.placeholder = "group name";
+  name.oninput = () => { s.section = name.value; persistItems(); };
+  h.appendChild(name);
+  let n = 0;
+  for (let j = k + 1; j < items.length && !isSect(items[j]); j++) n++;
+  const cnt = document.createElement("span"); cnt.className = "count";
+  cnt.textContent = `${n} rule${n === 1 ? "" : "s"}`;
+  h.appendChild(cnt);
+  const tools = document.createElement("span"); tools.className = "tools";
+  for (const [t, fn, title] of [
+      ["+", () => { let j = k + 1;
+                    while (j < items.length && !isSect(items[j])) j++;
+                    items.splice(j, 0, newRule()); s.collapsed = false;
+                    render(); }, "add rule to this group"],
+      ["↑", () => moveItem(k, -1), "move divider up"],
+      ["↓", () => moveItem(k, +1), "move divider down"],
+      ["✕", () => { items.splice(k, 1); render(); },
+       "remove divider (rules join the group above)"]]) {
+    const b = document.createElement("button");
+    b.textContent = t; b.onclick = fn; b.title = title;
+    if (t === "✕") b.className = "danger";
+    if (t === "+" && rules.length >= MAX_RULES) b.disabled = true;
+    tools.appendChild(b);
+  }
+  h.appendChild(tools);
+  return h;
+}
+const newRule = () => ({src: 0, dest: 0, classes: 0, chan: 0xFFFF,
+  sxMode: 0, sxId: 0, xform: 0, xparam: 0, label: ""});
 function render() {
+  rules = rulesOf(items);
+  persistItems();
   const host = $("rules"); host.innerHTML = "";
-  rules.forEach((r, i) => {
+  let hidden = false, ruleNo = 0;
+  items.forEach((it, k) => {
+    if (isSect(it)) {
+      hidden = it.collapsed;
+      host.appendChild(renderSection(it, k));
+      return;
+    }
+    const r = it, i = ruleNo++;
+    if (hidden) return;
     const card = document.createElement("div"); card.className = "rule";
     const row1 = document.createElement("div"); row1.className = "row";
     const idx = document.createElement("span");
     idx.className = "idx"; idx.textContent = (i + 1) + ".";
     row1.appendChild(idx);
+    const lab = document.createElement("input");
+    lab.className = "label"; lab.value = r.label || "";
+    lab.placeholder = describe(r); lab.title = "label (editor-side only)";
+    lab.oninput = () => { r.label = lab.value; persistItems(); };
+    row1.appendChild(lab);
+    const row1b = document.createElement("div"); row1b.className = "row";
+    const pad = document.createElement("span"); pad.className = "idx";
+    row1b.appendChild(pad);
     const srcSel = document.createElement("select");
     SRCS.forEach(([name, v]) => {
       const o = new Option(name, v);
@@ -380,22 +544,19 @@ function render() {
     });
     srcSel.value = r.src;
     srcSel.onchange = () => { r.src = +srcSel.value; };
-    row1.appendChild(srcSel);
+    row1b.appendChild(srcSel);
     const arrow = document.createElement("span");
     arrow.className = "arrow"; arrow.textContent = "→";
-    row1.appendChild(arrow);
+    row1b.appendChild(arrow);
     const dchips = document.createElement("span"); dchips.className = "chips";
     DESTS.forEach(([name, b]) => dchips.appendChild(
       chip(name, r.dest & (1 << b), () => { r.dest ^= (1 << b); render(); },
            false, trunkLocked("dest", b))));
-    row1.appendChild(dchips);
+    row1b.appendChild(dchips);
     const tools = document.createElement("span"); tools.className = "tools";
-    for (const [t, fn] of [["↑", () => { if (i) { [rules[i-1], rules[i]] =
-                             [rules[i], rules[i-1]]; render(); } }],
-                           ["↓", () => { if (i < rules.length - 1) {
-                             [rules[i+1], rules[i]] = [rules[i], rules[i+1]];
-                             render(); } }],
-                           ["✕", () => { rules.splice(i, 1); render(); }]]) {
+    for (const [t, fn] of [["↑", () => moveItem(k, -1)],
+                           ["↓", () => moveItem(k, +1)],
+                           ["✕", () => { items.splice(k, 1); render(); }]]) {
       const b = document.createElement("button");
       b.textContent = t; b.onclick = fn;
       if (t === "✕") b.className = "danger";
@@ -403,6 +564,7 @@ function render() {
     }
     row1.appendChild(tools);
     card.appendChild(row1);
+    card.appendChild(row1b);
 
     const row2 = document.createElement("div"); row2.className = "row";
     const l2 = document.createElement("span"); l2.className = "lbl";
@@ -536,7 +698,7 @@ async function doGet() {
   const blob = raw.slice(0, -2);
   const want = (raw[raw.length - 2] << 8) | raw[raw.length - 1];
   if (crc16(blob) !== want) throw new Error("GET reply CRC mismatch");
-  rules = decompile(blob); render();
+  adoptRules(decompile(blob)); render();
   log("info", `✔ GET: ${rules.length} rules`);
   setStatus(`loaded ${rules.length} rules from device`, "ok");
   return blob;
@@ -662,12 +824,19 @@ $("verifyBtn").onclick = () => guarded(doVerify);
 $("saveBtn").onclick = () => guarded(doSave);
 $("revertBtn").onclick = () => guarded(doRevert);
 $("testBtn").onclick = () => guarded(runTests);
-$("addBtn").onclick = () => { rules.push({src: 0, dest: 0, classes: 0,
-  chan: 0xFFFF, sxMode: 0, sxId: 0, xform: 0, xparam: 0}); render(); };
-$("studioBtn").onclick = () => { rules = STUDIO.map(r => ({...r})); render(); };
+$("addBtn").onclick = () => { items.push(newRule()); render(); };
+$("sectBtn").onclick = () => {
+  items.push({section: "group " + (items.filter(isSect).length + 1),
+              collapsed: false});
+  render();
+  const last = $("rules").querySelector(".sect:last-child input.name");
+  if (last) { last.focus(); last.select(); }
+};
+$("studioBtn").onclick = () => { items = cloneItems(STUDIO); render(); };
 $("exportBtn").onclick = () => {
+  // one ordered list: rules (with label) and {section} dividers
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([JSON.stringify(rules, null, 2)],
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(items, null, 2)],
                                         {type: "application/json"}));
   a.download = "escapement-config.json"; a.click();
 };
@@ -675,11 +844,9 @@ $("importBtn").onclick = () => $("importFile").click();
 $("importFile").onchange = async ev => {
   const f = ev.target.files[0]; if (!f) return;
   try {
-    const rs = JSON.parse(await f.text());
-    if (!Array.isArray(rs) || rs.length > MAX_RULES) throw new Error("bad file");
-    rules = rs.map(r => ({src: r.src|0, dest: r.dest>>>0, classes: r.classes|0,
-      chan: r.chan|0, sxMode: r.sxMode|0, sxId: r.sxId|0,
-      xform: r.xform|0, xparam: r.xparam|0}));
+    const xs = JSON.parse(await f.text());
+    if (!Array.isArray(xs)) throw new Error("bad file");
+    items = normalizeItems(xs);       // legacy plain-rule arrays import too
     render();
   } catch (e) { log("err", "import: " + e.message); }
   ev.target.value = "";
