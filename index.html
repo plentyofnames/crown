@@ -38,6 +38,8 @@
   .bar .sep { width: 1px; align-self: stretch; background: var(--line);
               margin: 0 4px; }
   #dirty { color: var(--warn); display: none; }
+  #restoreNote { color: var(--warn); display: none; }
+  #restoreNote button { padding: 2px 7px; font-size: 11px; margin-left: 4px; }
   .rule { background: var(--panel); border: 1px solid var(--line);
           border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; }
   .rule .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
@@ -115,6 +117,8 @@
     <button id="saveBtn">Save → NVS</button>
     <button id="revertBtn">Revert</button>
     <span id="dirty">RAM ≠ NVS (unsaved)</span>
+    <span id="restoreNote">Get replaced local edits
+      <button id="restoreBtn" title="put this browser's previous table back (not sent until Set)">Restore</button></span>
     <span class="sep"></span>
     <button id="addBtn">+ Rule</button>
     <button id="sectBtn">+ Group</button>
@@ -138,7 +142,8 @@
     voice classes, the mfr filter to SYSEX. Pick a rule's group from its
     menu; groups are blocks of the list (ungrouped rules come first), not
     routing. Labels and groups are stored on the device with Set / Save
-    (firmware ≥ 0.6), and in the JSON export.
+    (firmware ≥ 0.6), and in the JSON export. On connect the page loads
+    the device's current table.
     <span id="budget"></span></div>
 </section>
 <aside>
@@ -154,7 +159,7 @@
 </main>
 <script>
 "use strict";
-const BUILD = "2026-12-19a (names on device + group menu)";
+const BUILD = "2026-12-20a (auto-load on connect)";
 // ---------------------------------------------------------------- constants
 const PFX = [0xF0, 0x7D, 0x45, 0x53, 0x43];
 const CMD = { HELLO:0x01, GET:0x10, SET:0x11, SAVE:0x12, REVERT:0x13,
@@ -365,12 +370,8 @@ function bindPorts() {
   }
   setStatus(outPort && inPort ? `connected: ${outPort.name}` : "select ports",
             outPort && inPort ? "ok" : "");
-  // introduce ourselves: populate fw info, trunk state and jack locks
-  // without requiring a manual Hello click
-  if (outPort && inPort && !bindPorts.helloed) {
-    bindPorts.helloed = true;
-    setTimeout(() => guarded(doHello), 300);
-  }
+  // introduce ourselves and load the device's table without a click
+  if (outPort && inPort) setTimeout(autoSync, 300);
 }
 // --- Chrome 152 workaround -------------------------------------------
 // Chrome 152's broken MIDI1->UMP/SysEx7 conversion (fixed in 153) strips
@@ -836,6 +837,11 @@ function render() {
 
 // ------------------------------------------------------------- operations
 function setDirty(d) { $("dirty").style.display = d ? "inline" : "none"; }
+let beforeGet = null;           // local table a Get replaced, for Restore
+function showRestore(prev) {
+  beforeGet = prev;
+  $("restoreNote").style.display = prev ? "inline" : "none";
+}
 async function guarded(fn) {
   try { await fn(); }
   catch (e) { log("err", "✘ " + e.message); setStatus(e.message, "err"); }
@@ -868,6 +874,27 @@ async function doHello() {
     $("fwInfo").textContent = fwBase;
   }
   setStatus("device ok", "ok");
+}
+
+// On page load: Hello (fw info, trunk state, jack locks) then Get, so the
+// editor shows what the device is actually running. Once per page load;
+// a failed attempt (wrong port picked, device still booting) is retried
+// on the next port change, and Get stays available by hand.
+let autoSynced = false, autoSyncing = false;
+async function autoSync() {
+  if (autoSynced || autoSyncing || !outPort || !inPort || pending) return;
+  autoSyncing = true;
+  try {
+    await doHello();
+    await doGet();
+    autoSynced = true;
+  } catch (e) {
+    log("err", `auto-load from the device failed: ${e.message} — ` +
+               "check the ports, then press Get");
+    setStatus("auto-load failed: " + e.message, "err");
+  } finally {
+    autoSyncing = false;
+  }
 }
 
 let fwBase = "";
@@ -912,7 +939,15 @@ async function doGet() {
   const blob = raw.slice(0, -2);
   const want = (raw[raw.length - 2] << 8) | raw[raw.length - 1];
   if (crc16(blob) !== want) throw new Error("GET reply CRC mismatch");
+  // keep the local table: if the device's differs, offer it back
+  // (the untouched built-in default isn't worth offering)
+  const prev = cloneItems(items), prevHex = hex(compile(items, 2));
   adoptDevice(decompile(blob)); render();
+  const lost = hex(compile(items, 2)) !== prevHex &&
+               prevHex !== hex(compile(STUDIO, 2));
+  showRestore(lost ? prev : null);
+  if (lost) log("info", "the device's table replaced local edits that " +
+                        "weren't on it — Restore brings them back");
   log("info", `✔ GET: ${rules.length} rules`);
   setStatus(`loaded ${rules.length} rules from device`, "ok");
   return blob;
@@ -925,6 +960,7 @@ async function doSet() {
   const payload = nibblize(withCrc(compile(items)));
   expectAck(await xact(CMD.SET, payload), CMD.SET, "SET");
   setDirty(true);
+  showRestore(null);
   log("info", `✔ SET: ${rules.length} rules live (RAM)` +
       (devFormat >= 2 ? `, ${items.filter(isSect).length} groups + labels` : ""));
   setStatus("config applied (not saved)", "ok");
@@ -1097,6 +1133,12 @@ $("trunkBtn").onclick = () => {
   r.style.display = r.style.display === "none" ? "" : "none";
 };
 $("trunkApply").onclick = () => guarded(doTrunkSet);
+$("restoreBtn").onclick = () => {
+  if (!beforeGet) return;
+  items = beforeGet; showRestore(null); render();
+  log("info", "local edits restored — not on the device until Set");
+  setStatus("local edits restored (not applied)", "");
+};
 $("clearLog").onclick = () => { $("log").innerHTML = ""; };
 $("outSel").onchange = $("inSel").onchange = bindPorts;
 
