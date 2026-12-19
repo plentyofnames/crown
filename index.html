@@ -61,6 +61,16 @@
   .sect .count { color: var(--dim); font-size: 11px; }
   .sect .tools { margin-left: auto; display: flex; gap: 4px; }
   .sect .tools button { padding: 2px 7px; font-size: 11px; }
+  .sect.ungrouped { border-bottom-style: dashed; }
+  .sect.ungrouped .title { color: var(--dim); font-size: 11px; letter-spacing: .5px;
+                           text-transform: uppercase; padding-left: 20px; }
+  .rule select.grp { font-size: 11px; padding: 2px 4px; max-width: 170px;
+                     color: var(--dim); }
+  .rule select.grp:hover, .rule select.grp:focus { color: var(--fg); }
+  .rule.flash { animation: flash 1.2s ease-out; }
+  @keyframes flash { from { border-color: var(--acc); box-shadow: 0 0 0 2px var(--acc); } }
+  #budget { color: var(--dim); font-size: 11px; }
+  #budget.warn { color: var(--warn); } #budget.err { color: var(--err); }
   .rule .arrow { color: var(--dim); }
   .lbl { color: var(--dim); font-size: 11px; width: 26px; text-align: right; }
   .chips { display: flex; gap: 3px; flex-wrap: wrap; }
@@ -124,9 +134,12 @@
   </div>
   <div id="rules"></div>
   <div class="hint">Rules are evaluated top-down, first match wins per
-    destination. Channels apply to voice classes, the mfr filter to SYSEX.
-    Labels and groups live in this editor (and its JSON export), not on
-    the device — groups are dividers in the ordered list, not routing.</div>
+    destination — the list order is the evaluation order. Channels apply to
+    voice classes, the mfr filter to SYSEX. Pick a rule's group from its
+    menu; groups are blocks of the list (ungrouped rules come first), not
+    routing. Labels and groups are stored on the device with Set / Save
+    (firmware ≥ 0.6), and in the JSON export.
+    <span id="budget"></span></div>
 </section>
 <aside>
   <div class="side">
@@ -141,7 +154,7 @@
 </main>
 <script>
 "use strict";
-const BUILD = "2026-09-11a (labels + groups)";
+const BUILD = "2026-12-19a (names on device + group menu)";
 // ---------------------------------------------------------------- constants
 const PFX = [0xF0, 0x7D, 0x45, 0x53, 0x43];
 const CMD = { HELLO:0x01, GET:0x10, SET:0x11, SAVE:0x12, REVERT:0x13,
@@ -162,11 +175,15 @@ const CLS = [["NOTE",0x0001],["CC",0x0002],["PROG",0x0004],["PRESS",0x0008],
              ["BEND",0x0010],["SYSEX",0x0020],["CLK",0x0040],["TRAN",0x0080],
              ["SPP",0x0100],["SYSC",0x0200],["SENS",0x0400],["RST",0x0800]];
 const VOICE = 0x001F, MAX_RULES = 64;
+// names section limits (blob format 2, firmware >= 0.6)
+const MAX_GROUPS = 16, GROUP_NAME_MAX = 32, LABEL_MAX = 40, NAMES_MAX = 1536;
 
 // Editor-side list items: firmware rules plus positional section headers
-// ({section:"name", collapsed}). Labels/sections never reach the device —
-// the 16-byte rule blob has no room for text — they live in the JSON
-// export and in localStorage.
+// ({section:"name", collapsed}). A group is the block of rules after its
+// header; rules before the first header are ungrouped. On format-2
+// firmware the labels and group headers travel with the rules in the
+// SET/GET blob (names section) and persist on the device; they also live
+// in the JSON export and in localStorage.
 const STUDIO = (() => {                 // brief §6 — the live studio table
   const sect = name => ({section: name, collapsed: false});
   const tap  = s => ({src:s, dest:0x0100, classes:0x023F, chan:0xFFFF,
@@ -209,9 +226,18 @@ function denibblize(n) {
     out[i] = ((n[2 * i] & 15) << 4) | (n[2 * i + 1] & 15);
   return out;
 }
-function compile(rs) {
+const utf8 = new TextEncoder(), utf8d = new TextDecoder();
+const u8len = s => utf8.encode(s).length;
+function clampUtf8(s, max) {        // cut at a code point boundary
+  if (u8len(s) <= max) return s;
+  let out = "";
+  for (const ch of s) { if (u8len(out + ch) > max) break; out += ch; }
+  return out;
+}
+// header + rules: the format-1 routing table (format 2 shares it)
+function compileRules(rs, fmt = 1) {
   const blob = new Uint8Array(8 + rs.length * 16);
-  blob.set([0x45, 0x53, 0x43, 1, rs.length, 0, 0, 0]);
+  blob.set([0x45, 0x53, 0x43, fmt, rs.length, 0, 0, 0]);
   const dv = new DataView(blob.buffer);
   rs.forEach((r, i) => {
     const o = 8 + i * 16;
@@ -223,20 +249,61 @@ function compile(rs) {
   });
   return blob;
 }
+// format-2 names section: [groups] {first_rule, flags, len, name}* then
+// one {len, label} per rule — see esc_config.h
+function namesSection(xs) {
+  const groups = [], labels = [];
+  let n = 0;
+  for (const it of xs) {
+    if (isSect(it)) groups.push([n, it.collapsed ? 1 : 0, utf8.encode(it.section)]);
+    else { labels.push(utf8.encode(it.label || "")); n++; }
+  }
+  const out = [groups.length];
+  for (const [first, flags, name] of groups) out.push(first, flags, name.length, ...name);
+  for (const l of labels) out.push(l.length, ...l);
+  return Uint8Array.from(out);
+}
+// items (rules + group headers) -> wire blob; format 1 drops the names
+function compile(xs, fmt = devFormat || 2) {
+  const head = compileRules(rulesOf(xs), fmt >= 2 ? 2 : 1);
+  if (fmt < 2) return head;
+  const nm = namesSection(xs);
+  const blob = new Uint8Array(head.length + nm.length);
+  blob.set(head); blob.set(nm, head.length);
+  return blob;
+}
+// wire blob -> {rules, names}; names = null for format 1
 function decompile(blob) {
   if (blob.length < 8 || blob[0] !== 0x45 || blob[1] !== 0x53 ||
       blob[2] !== 0x43) throw new Error("bad magic");
-  if (blob[3] !== 1) throw new Error("unknown format " + blob[3]);
-  const n = blob[4];
-  if (blob.length !== 8 + 16 * n) throw new Error("length mismatch");
+  const fmt = blob[3];
+  if (fmt !== 1 && fmt !== 2) throw new Error("unknown format " + fmt);
+  const n = blob[4], rlen = 8 + 16 * n;
+  if (fmt === 1 ? blob.length !== rlen : blob.length < rlen + 1)
+    throw new Error("length mismatch");
   const dv = new DataView(blob.buffer, blob.byteOffset);
-  return Array.from({length: n}, (_, i) => {
+  const rules = Array.from({length: n}, (_, i) => {
     const o = 8 + i * 16;
     return { dest: dv.getUint32(o, true), classes: dv.getUint16(o + 4, true),
              chan: dv.getUint16(o + 6, true), src: blob[o + 8],
              sxMode: blob[o + 9], sxId: blob[o + 10],
              xform: blob[o + 11], xparam: blob[o + 12] };
   });
+  if (fmt === 1) return {rules, names: null};
+  let o = rlen;
+  const text = len => {
+    if (!(o + len <= blob.length)) throw new Error("names truncated");
+    const s = utf8d.decode(blob.slice(o, o + len)); o += len; return s;
+  };
+  const groups = [], labels = [];
+  for (let g = blob[o++]; g > 0; g--) {
+    const first = blob[o], flags = blob[o + 1], len = blob[o + 2];
+    o += 3;
+    groups.push({first, collapsed: !!(flags & 1), name: text(len)});
+  }
+  for (let i = 0; i < n; i++) labels.push(text(blob[o++]));
+  if (o !== blob.length) throw new Error("names length mismatch");
+  return {rules, names: {groups, labels}};
 }
 const withCrc = blob => {
   const c = crc16(blob);
@@ -245,6 +312,7 @@ const withCrc = blob => {
 
 // -------------------------------------------------------------------- MIDI
 let midi = null, outPort = null, inPort = null, pending = null;
+let devFormat = 0;        // blob format from HELLO (0 = not asked yet)
 const $ = id => document.getElementById(id);
 const hex = a => [...a].map(b => b.toString(16).padStart(2, "0")).join(" ");
 function log(cls, text) {
@@ -387,7 +455,7 @@ let trunkInfo = null;     // {role, own, peer, link} from TRUNKQ
 
 // --- annotation persistence ------------------------------------------
 const LS_ITEMS = "crown.items", LS_LABELS = "crown.labels";
-const fingerprint = r => hex(compile([r]).slice(8));
+const fingerprint = r => hex(compileRules([r]).slice(8));
 function loadItems() {
   try {
     const xs = JSON.parse(localStorage.getItem(LS_ITEMS));
@@ -399,14 +467,16 @@ function normalizeItems(xs) {
   const out = [];
   for (const it of xs) {
     if (it && typeof it.section === "string")
-      out.push({section: it.section, collapsed: !!it.collapsed});
+      out.push({section: clampUtf8(it.section, GROUP_NAME_MAX),
+                collapsed: !!it.collapsed});
     else if (it && typeof it === "object")
       out.push({src: it.src|0, dest: it.dest>>>0, classes: it.classes|0,
         chan: it.chan|0, sxMode: it.sxMode|0, sxId: it.sxId|0,
         xform: it.xform|0, xparam: it.xparam|0,
-        label: typeof it.label === "string" ? it.label : ""});
+        label: typeof it.label === "string" ? clampUtf8(it.label, LABEL_MAX) : ""});
   }
   if (rulesOf(out).length > MAX_RULES) throw new Error("too many rules");
+  if (out.filter(isSect).length > MAX_GROUPS) throw new Error("too many groups");
   return out;
 }
 function persistItems() {
@@ -419,14 +489,36 @@ function persistItems() {
     localStorage.setItem(LS_LABELS, JSON.stringify(map));
   } catch (e) {}
 }
-// adopt a rule table read from the device, keeping annotations when the
-// bytes match the local table; otherwise fall back to fingerprint labels
-function adoptRules(rs) {
+// rebuild the item list from a device table and its names section
+function itemsFromDevice(rs, nm) {
+  const out = [], sect = g => ({section: g.name, collapsed: g.collapsed});
+  let g = 0;
+  rs.forEach((r, i) => {
+    while (g < nm.groups.length && nm.groups[g].first <= i) out.push(sect(nm.groups[g++]));
+    out.push({...r, label: nm.labels[i] || ""});
+  });
+  while (g < nm.groups.length) out.push(sect(nm.groups[g++]));
+  return out;
+}
+// adopt a config read from the device. Names stored on the device win.
+// A device without names (firmware < 0.6, or a table saved before names
+// existed) keeps this browser's annotations when the rule bytes match —
+// the next Set/Save then writes them to the device; otherwise labels
+// re-attach by rule fingerprint and groups are dropped.
+function adoptDevice({rules: rs, names: nm}) {
+  if (nm && (nm.groups.length || nm.labels.some(Boolean))) {
+    items = itemsFromDevice(rs, nm);
+    log("info", "labels + groups loaded from the device");
+    return;
+  }
   const local = rules;
   const same = rs.length === local.length &&
                rs.every((r, i) => fingerprint(r) === fingerprint(local[i]));
   if (same) {
     local.forEach((l, i) => Object.assign(l, rs[i]));
+    if (nm && (items.some(isSect) || local.some(r => r.label)))
+      log("info", "device has no labels/groups stored yet — kept this " +
+                  "browser's; Save to store them on the device");
     return;
   }
   let map = {};
@@ -466,10 +558,66 @@ function chip(text, on, cb, mini, dis) {
   else c.onclick = cb;
   return c;
 }
-function moveItem(k, dir) {          // swap list positions k and k+dir
+// --- list + group operations ------------------------------------------
+// A group is its header plus the rules up to the next header; ungrouped
+// rules sit before the first header. List order = evaluation order.
+const blockEnd = k => {               // index after the block starting at k
+  let e = k + 1;
+  while (e < items.length && !isSect(items[e])) e++;
+  return e;
+};
+const firstSect = () => {
+  const i = items.findIndex(isSect);
+  return i < 0 ? items.length : i;
+};
+let flashItem = null;                 // item to scroll to + flash after render
+function moveItem(k, dir) {           // move a rule within its group
   const j = k + dir;
-  if (j < 0 || j >= items.length) return;
+  if (j < 0 || j >= items.length || isSect(items[j])) return;
   [items[k], items[j]] = [items[j], items[k]];
+  render();
+}
+// move a rule to the end of group g (index among headers), or to the end
+// of the ungrouped block (g < 0)
+function moveToGroup(r, g) {
+  items.splice(items.indexOf(r), 1);
+  let at;
+  if (g < 0) at = firstSect();
+  else {
+    const s = items.filter(isSect)[g];
+    s.collapsed = false;
+    at = blockEnd(items.indexOf(s));
+  }
+  items.splice(at, 0, r);
+  flashItem = r;
+  render();
+}
+function newGroup(name) {
+  const s = {section: clampUtf8(name, GROUP_NAME_MAX), collapsed: false};
+  items.push(s);
+  return s;
+}
+function moveGroup(k, dir) {          // swap whole group blocks
+  if (dir < 0) {
+    let p = k - 1;
+    while (p >= 0 && !isSect(items[p])) p--;
+    if (p < 0) return;
+    items.splice(p, 0, ...items.splice(k, blockEnd(k) - k));
+  } else {
+    const e = blockEnd(k);
+    if (e >= items.length) return;
+    items.splice(k, 0, ...items.splice(e, blockEnd(e) - e));
+  }
+  render();
+}
+function deleteGroup(k) {
+  const e = blockEnd(k), n = e - k - 1, s = items[k];
+  if (n && !confirm(`Remove group "${s.section}"? Its ${n} rule` +
+      `${n === 1 ? "" : "s"} become${n === 1 ? "s" : ""} ungrouped (moved ` +
+      `up, ahead of all groups — evaluation order changes accordingly).`))
+    return;
+  const moved = items.splice(k, e - k).slice(1);
+  items.splice(firstSect(), 0, ...moved);
   render();
 }
 function renderSection(s, k) {
@@ -482,31 +630,75 @@ function renderSection(s, k) {
   const name = document.createElement("input");
   name.className = "name"; name.value = s.section;
   name.placeholder = "group name";
-  name.oninput = () => { s.section = name.value; persistItems(); };
+  name.oninput = () => {
+    const v = clampUtf8(name.value, GROUP_NAME_MAX);
+    if (v !== name.value) name.value = v;
+    s.section = v; persistItems();
+  };
+  name.onchange = () => render();     // refresh the rules' group menus
   h.appendChild(name);
-  let n = 0;
-  for (let j = k + 1; j < items.length && !isSect(items[j]); j++) n++;
+  const n = blockEnd(k) - k - 1;
   const cnt = document.createElement("span"); cnt.className = "count";
   cnt.textContent = `${n} rule${n === 1 ? "" : "s"}`;
   h.appendChild(cnt);
+  const first = items.findIndex(isSect) === k;
+  const last = blockEnd(k) >= items.length;
   const tools = document.createElement("span"); tools.className = "tools";
-  for (const [t, fn, title] of [
-      ["+", () => { let j = k + 1;
-                    while (j < items.length && !isSect(items[j])) j++;
-                    items.splice(j, 0, newRule()); s.collapsed = false;
-                    render(); }, "add rule to this group"],
-      ["↑", () => moveItem(k, -1), "move divider up"],
-      ["↓", () => moveItem(k, +1), "move divider down"],
-      ["✕", () => { items.splice(k, 1); render(); },
-       "remove divider (rules join the group above)"]]) {
+  for (const [t, fn, title, off] of [
+      ["+", () => { const r = newRule(); items.splice(blockEnd(k), 0, r);
+                    s.collapsed = false; flashItem = r; render(); },
+       "add a rule to this group", rules.length >= MAX_RULES],
+      ["↑", () => moveGroup(k, -1), "move group up", first],
+      ["↓", () => moveGroup(k, +1), "move group down", last],
+      ["✕", () => deleteGroup(k), "remove group (its rules become ungrouped)"]]) {
     const b = document.createElement("button");
-    b.textContent = t; b.onclick = fn; b.title = title;
+    b.textContent = t; b.onclick = fn; b.title = title; b.disabled = !!off;
     if (t === "✕") b.className = "danger";
-    if (t === "+" && rules.length >= MAX_RULES) b.disabled = true;
     tools.appendChild(b);
   }
   h.appendChild(tools);
   return h;
+}
+function renderUngroupedHeader() {
+  const h = document.createElement("div"); h.className = "sect ungrouped";
+  const t = document.createElement("span"); t.className = "title";
+  t.textContent = "ungrouped";
+  h.appendChild(t);
+  return h;
+}
+// the per-rule group menu: no group / each group / new group…
+function groupMenu(r, k) {
+  const sects = items.filter(isSect);
+  let cur = -1;
+  for (let j = k - 1; j >= 0; j--) if (isSect(items[j])) { cur = sects.indexOf(items[j]); break; }
+  const sel = document.createElement("select");
+  sel.className = "grp"; sel.title = "group";
+  sel.add(new Option("no group", -1));
+  sects.forEach((s, g) => sel.add(new Option("▸ " + (s.section || `(group ${g + 1})`), g)));
+  const add = new Option("+ new group…", "new");
+  add.disabled = sects.length >= MAX_GROUPS;
+  sel.add(add);
+  sel.value = cur;
+  sel.onchange = () => {
+    if (sel.value === "new") {
+      const name = prompt("Name of the new group:", `group ${sects.length + 1}`);
+      if (name === null) { sel.value = cur; return; }
+      newGroup(name);
+      moveToGroup(r, sects.length);
+    } else if (+sel.value !== cur) {
+      moveToGroup(r, +sel.value);
+    }
+  };
+  return sel;
+}
+function namesBudget() {
+  const used = namesSection(items).length, el = $("budget");
+  const over = used > NAMES_MAX;
+  el.textContent = used > NAMES_MAX * 0.75
+    ? `Labels + group names: ${used}/${NAMES_MAX} bytes${over ? " — too long for the device, shorten some" : ""}.`
+    : "";
+  el.className = over ? "err" : used > NAMES_MAX * 0.75 ? "warn" : "";
+  return used;
 }
 const newRule = () => ({src: 0, dest: 0, classes: 0, chan: 0xFFFF,
   sxMode: 0, sxId: 0, xform: 0, xparam: 0, label: ""});
@@ -514,7 +706,8 @@ function render() {
   rules = rulesOf(items);
   persistItems();
   const host = $("rules"); host.innerHTML = "";
-  let hidden = false, ruleNo = 0;
+  let hidden = false, ruleNo = 0, flashCard = null;
+  if (items.some(isSect) && !isSect(items[0])) host.appendChild(renderUngroupedHeader());
   items.forEach((it, k) => {
     if (isSect(it)) {
       hidden = it.collapsed;
@@ -524,15 +717,21 @@ function render() {
     const r = it, i = ruleNo++;
     if (hidden) return;
     const card = document.createElement("div"); card.className = "rule";
+    if (r === flashItem) flashCard = card;
     const row1 = document.createElement("div"); row1.className = "row";
     const idx = document.createElement("span");
     idx.className = "idx"; idx.textContent = (i + 1) + ".";
     row1.appendChild(idx);
     const lab = document.createElement("input");
     lab.className = "label"; lab.value = r.label || "";
-    lab.placeholder = describe(r); lab.title = "label (editor-side only)";
-    lab.oninput = () => { r.label = lab.value; persistItems(); };
+    lab.placeholder = describe(r); lab.title = "label";
+    lab.oninput = () => {
+      const v = clampUtf8(lab.value, LABEL_MAX);
+      if (v !== lab.value) lab.value = v;
+      r.label = v; persistItems(); namesBudget();
+    };
     row1.appendChild(lab);
+    row1.appendChild(groupMenu(r, k));
     const row1b = document.createElement("div"); row1b.className = "row";
     const pad = document.createElement("span"); pad.className = "idx";
     row1b.appendChild(pad);
@@ -554,11 +753,13 @@ function render() {
            false, trunkLocked("dest", b))));
     row1b.appendChild(dchips);
     const tools = document.createElement("span"); tools.className = "tools";
-    for (const [t, fn] of [["↑", () => moveItem(k, -1)],
-                           ["↓", () => moveItem(k, +1)],
-                           ["✕", () => { items.splice(k, 1); render(); }]]) {
+    const edge = j => j < 0 || j >= items.length || isSect(items[j]);
+    for (const [t, fn, title, off] of [
+        ["↑", () => moveItem(k, -1), "move up within the group", edge(k - 1)],
+        ["↓", () => moveItem(k, +1), "move down within the group", edge(k + 1)],
+        ["✕", () => { items.splice(k, 1); render(); }, "delete rule"]]) {
       const b = document.createElement("button");
-      b.textContent = t; b.onclick = fn;
+      b.textContent = t; b.onclick = fn; b.title = title; b.disabled = !!off;
       if (t === "✕") b.className = "danger";
       tools.appendChild(b);
     }
@@ -624,6 +825,13 @@ function render() {
     host.appendChild(card);
   });
   $("addBtn").disabled = rules.length >= MAX_RULES;
+  $("sectBtn").disabled = items.filter(isSect).length >= MAX_GROUPS;
+  namesBudget();
+  if (flashCard) {
+    flashCard.classList.add("flash");
+    flashCard.scrollIntoView({block: "nearest"});
+  }
+  flashItem = null;
 }
 
 // ------------------------------------------------------------- operations
@@ -643,7 +851,13 @@ async function doHello() {
   const r = await xact(CMD.HELLO);
   if (r.cmd !== RSP.HELLO) throw new Error("bad HELLO reply");
   const [maj, min, fmt, max, caps] = r.payload;
+  devFormat = fmt;
   fwBase = `fw ${maj}.${min} · format ${fmt} · ${max} rules`;
+  if (fmt < 2 && !doHello.warned) {
+    doHello.warned = true;
+    log("err", "firmware < 0.6: labels and groups can't be stored on this " +
+               "device — they stay in this browser and the JSON export");
+  }
   if (caps & 1) {
     await refreshTrunk();
     $("trunkBtn").style.display = "";
@@ -698,16 +912,21 @@ async function doGet() {
   const blob = raw.slice(0, -2);
   const want = (raw[raw.length - 2] << 8) | raw[raw.length - 1];
   if (crc16(blob) !== want) throw new Error("GET reply CRC mismatch");
-  adoptRules(decompile(blob)); render();
+  adoptDevice(decompile(blob)); render();
   log("info", `✔ GET: ${rules.length} rules`);
   setStatus(`loaded ${rules.length} rules from device`, "ok");
   return blob;
 }
 async function doSet() {
-  const payload = nibblize(withCrc(compile(rules)));
+  if (!devFormat) await doHello();      // which blob format to send
+  if (devFormat >= 2 && namesBudget() > NAMES_MAX)
+    throw new Error(`labels + group names too long for the device ` +
+                    `(${namesSection(items).length}/${NAMES_MAX} bytes)`);
+  const payload = nibblize(withCrc(compile(items)));
   expectAck(await xact(CMD.SET, payload), CMD.SET, "SET");
   setDirty(true);
-  log("info", `✔ SET: ${rules.length} rules live (RAM)`);
+  log("info", `✔ SET: ${rules.length} rules live (RAM)` +
+      (devFormat >= 2 ? `, ${items.filter(isSect).length} groups + labels` : ""));
   setStatus("config applied (not saved)", "ok");
   if (trunkInfo && !trunkInfo.link && rulesUseRemote()) {
     log("err", "⚠ secondary is OFFLINE — remote rules are inert until " +
@@ -715,8 +934,8 @@ async function doSet() {
   }
 }
 async function doVerify() {
-  const sent = compile(rules);
   await doSet();
+  const sent = compile(items);
   const got = await doGet();
   const same = sent.length === got.length && sent.every((b, i) => b === got[i]);
   if (!same) throw new Error("verify: readback differs!");
@@ -729,7 +948,8 @@ async function doSave() {
   await doSet();
   expectAck(await xact(CMD.SAVE), CMD.SAVE, "SAVE");
   setDirty(false);
-  log("info", "✔ SAVE: table applied + persisted to NVS");
+  log("info", "✔ SAVE: table" + (devFormat >= 2 ? " + labels/groups" : "") +
+              " applied + persisted to NVS");
   setStatus("saved to NVS", "ok");
   if (trunkInfo) {
     await refreshTrunk();
@@ -770,9 +990,10 @@ async function runTests() {
         return denibblize(r.payload).slice(0, -2); })(); } catch (e) {}
   try {
     const r = await xact(CMD.HELLO);
-    res("HELLO", r.cmd === RSP.HELLO && r.payload[2] === 1 &&
+    if (r.cmd === RSP.HELLO) devFormat = r.payload[2];
+    res("HELLO", r.cmd === RSP.HELLO && (r.payload[2] === 1 || r.payload[2] === 2) &&
         r.payload[3] === 64,
-        `fw ${r.payload[0]}.${r.payload[1]}` +
+        `fw ${r.payload[0]}.${r.payload[1]} format ${r.payload[2]}` +
         ((r.payload[4] & 1) ? " trunk" : ""));
   } catch (e) { res("HELLO", false, e.message); }
   try {
@@ -785,10 +1006,27 @@ async function runTests() {
         sent.every((b, i) => b === got[i]));
   } catch (e) { res("SET → GET round-trip", false, e.message); }
 
+  if (devFormat >= 2) {
+    try {                             // format-1 SETs stay accepted
+      const v1 = compileRules(rulesOf(STUDIO), 1);
+      expectAck(await xact(CMD.SET, nibblize(withCrc(v1))), CMD.SET, "SET v1");
+      const g = await xact(CMD.GET);
+      const d = decompile(denibblize(g.payload).slice(0, -2));
+      res("format-1 SET accepted, names cleared",
+          hex(compileRules(d.rules)) === hex(compileRules(rulesOf(STUDIO))) &&
+          !d.names.groups.length && d.names.labels.every(l => !l));
+    } catch (e) { res("format-1 SET accepted, names cleared", false, e.message); }
+    const one = compileRules([rulesOf(STUDIO)[0]], 2);
+    const withNames = nm => Uint8Array.from([...one, ...nm]);
+    await expectNack("label 41 bytes → 0x05", frame(CMD.SET,
+      nibblize(withCrc(withNames([0, 41, ...new Array(41).fill(0x41)])))), 5);
+    await expectNack("names truncated → 0x01", frame(CMD.SET,
+      nibblize(withCrc(withNames([0])))), 1);
+  }
   const good = compile(STUDIO);
   const badCrc = withCrc(good); badCrc[badCrc.length - 1] ^= 0x01;
   await expectNack("bad CRC → 0x02", frame(CMD.SET, nibblize(badCrc)), 2);
-  const badFmt = Uint8Array.from(good); badFmt[3] = 2;
+  const badFmt = Uint8Array.from(good); badFmt[3] = 3;
   await expectNack("bad format → 0x03", frame(CMD.SET, nibblize(withCrc(badFmt))), 3);
   const many = new Uint8Array(8 + 65 * 16);
   many.set([0x45, 0x53, 0x43, 1, 65, 0, 0, 0]);
@@ -824,10 +1062,13 @@ $("verifyBtn").onclick = () => guarded(doVerify);
 $("saveBtn").onclick = () => guarded(doSave);
 $("revertBtn").onclick = () => guarded(doRevert);
 $("testBtn").onclick = () => guarded(runTests);
-$("addBtn").onclick = () => { items.push(newRule()); render(); };
+$("addBtn").onclick = () => {           // new rules start ungrouped
+  const r = newRule();
+  items.splice(firstSect(), 0, r);
+  flashItem = r; render();
+};
 $("sectBtn").onclick = () => {
-  items.push({section: "group " + (items.filter(isSect).length + 1),
-              collapsed: false});
+  newGroup("group " + (items.filter(isSect).length + 1));
   render();
   const last = $("rules").querySelector(".sect:last-child input.name");
   if (last) { last.focus(); last.select(); }

@@ -29,11 +29,14 @@ and the box reroutes live; **Save** persists to flash.
   the RAM≠NVS state.
 - **Built-in protocol test suite** — one click runs the device through the
   HELLO/round-trip/error-path battery and restores the pre-test state.
-- **Labels and groups** — name each rule, and divide the ordered list into
-  collapsible groups. Both are editor-side only (the 16-byte rule has no
-  room for text): they ride along in the JSON export and in the browser's
-  local storage, and survive a device **Get** as long as the rule bytes
-  still match. Unlabelled rules show an auto-generated summary.
+- **Labels and groups** — name each rule and put it in a collapsible group
+  with the small group menu on each rule (or leave it ungrouped). Groups are
+  blocks of the ordered list (ungrouped rules first), so what you see top to
+  bottom is still the evaluation order. With firmware ≥ 0.6 labels and groups
+  are **stored on the device** together with the rules (Set / Save, read back
+  by Get); with older firmware they stay in the browser's local storage. They
+  always ride along in the JSON export. Unlabelled rules show an
+  auto-generated summary.
 - **JSON import/export** of rule tables (with labels and group dividers);
   the reference studio table ships in the page.
 - No build step, no dependencies — one static page.
@@ -82,7 +85,9 @@ F0 7D 45 53 43 <cmd> <data…> F7
 | `13` | REVERT — reload the persisted config |
 
 Config payloads are a packed little-endian rule blob (16 bytes/rule) with
-CRC-16/CCITT-FALSE appended, transmitted as 7-bit-clean nibble pairs. Every
+CRC-16/CCITT-FALSE appended, transmitted as 7-bit-clean nibble pairs. Blob
+format 2 (firmware ≥ 0.6) appends a names section — group dividers and rule
+labels, UTF-8 — after the rules; format-1 blobs are still accepted. Every
 SET/SAVE/REVERT is answered by exactly one ACK or NACK with a specific
 error code; the blob format already reserves address space for a planned
 second, trunk-linked Escapement unit (8-in/16-out as one device).
